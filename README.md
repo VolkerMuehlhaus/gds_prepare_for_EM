@@ -4,23 +4,7 @@ gds_prepare_for_EM is one of several open-source tools for EM simulation of IHP 
 
 ---
 
-**Version 1.9.1: holes in merged metal are kept.** When shapes are merged (`gds_prepare_for_EM`, `gds_simplify`, setupEM's Simplify GDS, the gds2palace MCP server), a hole in the merged shape could come out filled: the geometry library returned it as a separate polygon, which every GDSII reader takes as metal. It happened in some unions of many shapes, e.g. a cut-out of a Metal1 plane around transistors. Layouts prepared with an earlier version may have such filled cut-outs.
-
-**Version 1.9: layers with a datatype.** A stackup layer that names its GDS datatype (gds2palace stackup format 3.2, e.g. a metal on 68/20 and a via on 68/44) is now simplified on that datatype only. This concerns setupEM's Simplify GDS and the gds2palace MCP server, which take their layers from the stackup (`layers_from_stackup()` in `gds_simplify_for_em`): before, such layers were left out without a message. The command-line tools and layouts on plain layer numbers work as before.
-
-**Version 1.8: the tools now use gdstk instead of gdspy, and are 3 to 15 times faster.** Layouts where gdspy never finished (it could hang on some polygons with holes) now run in seconds.
-
-Large layouts with millions of fill vias, such as a full chip with its pad frame, are also much faster: seal-ring detection and via merging took minutes there (440 s for one PA chip, now 80 s). On long runs, gds_prepare_for_EM shows how far it is every 10 seconds, and how long each step took.
-
-Results change in three places. Simulations of a layout prepared with 1.8 are not directly comparable with ones prepared with 1.7:
-- **Merged vias are complete.** Before, shrinking a merged via back after merging cut strips of up to about 2 µm out of it, along the slit that encodes a hole and along fracture lines. Rings of vias came out cut open. Merged via area typically goes up by 0.5 to 10%, and by up to 25% on large via fields.
-- **Circuit blocks are no longer deleted as seal rings** when their wiring is drawn as paths and only fill sits along their border.
-- **Holes are filled only if they are density-fill cutouts.** Before, every hole in a metal polygon was filled: a ground plane's clearance around a circuit became solid metal covering the circuit (TopMetal2 of a PA became one rectangle), as did openings under pads and around inductors. Now a hole with a metal island inside, or a large one-off opening, is kept. Metal area goes down where such holes were filled before.
-- **Without `--cell`, setupEM's Simplify GDS and the gds2palace MCP server take the design cell**, the same one the command-line tools take: the largest top-level cell, never KLayout's `$$$CONTEXT_INFO$$$`. Before, they took the first top-level cell, and for some KLayout files the output contained only `$$$CONTEXT_INFO$$$`.
-
-`open_gds_cell()` in gds_simplify_for_em now returns gdstk objects. setupEM and gds2palace_mcp need versions that support this.
-
-**Version 1.2: all-new, geometry-based algorithms across every tool, replacing the earlier hardcoded heuristics — for significantly cleaner and more general simplification output.**
+**Version 1.9.1: holes in merged metal are kept.** Before, a hole in merged metal could come out filled. See [What's new](https://github.com/VolkerMuehlhaus/gds_prepare_for_EM/blob/main/doc/CHANGES.md) for all versions.
 
 ---
 
