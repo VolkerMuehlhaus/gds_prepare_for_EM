@@ -266,7 +266,9 @@ def validate_and_repair_polygons(library, layers_list, min_hole_area=1e-6):
             if fixed is not None:
                 print(cell.name, ': repairing invalid polygon #', str(n), 'layer', str(poly_layer))
                 remove.append(poly)
-                add.extend(fixed)
+                # the pieces cover the polygon's area: a merged via's fill factor holds for each of them
+                fill_factor = get_fill_factor(poly) if poly.properties else None
+                add.extend(set_fill_factor(piece, fill_factor) for piece in fixed)
                 repaired_count += 1
             else:
                 reason = explain_validity(shapely_poly)
@@ -943,6 +945,63 @@ def polygons_by_spec(cell, depth=None):
     for p in cell.get_polygons(depth=depth, include_paths=True):
         result[(p.layer, p.datatype)].append(p.points)
     return dict(result)
+
+
+# Fill factor of a merged via polygon, as a GDS property: the fraction of its area that is real via metal (the
+# original vias' area / the merged area). gds2palace reads it for settings['fill_factor_correction'].
+# Value "fill_factor=0.1770" on attribute FILL_FACTOR_ATTRIBUTE; a reader looks for the "fill_factor=" text.
+FILL_FACTOR_ATTRIBUTE = 1
+FILL_FACTOR_PREFIX = "fill_factor="
+
+
+def get_fill_factor(polygon):
+    """The fill factor stored on a gdstk polygon (see FILL_FACTOR_ATTRIBUTE), None if it has none."""
+    for prop in polygon.properties:
+        # GDS properties: ['S_GDS_PROPERTY', attribute, b'value\0']
+        if len(prop) == 3 and prop[0] == "S_GDS_PROPERTY":
+            value = prop[2].decode(errors="replace") if isinstance(prop[2], bytes) else str(prop[2])
+            value = value.rstrip("\0").strip()
+            if value.startswith(FILL_FACTOR_PREFIX):
+                try:
+                    return min(1.0, max(0.0, float(value[len(FILL_FACTOR_PREFIX):])))
+                except ValueError:
+                    return None
+    return None
+
+
+def set_fill_factor(polygon, fill_factor):
+    """Store fill_factor on a gdstk polygon (see FILL_FACTOR_ATTRIBUTE); None: nothing stored."""
+    if fill_factor is not None:
+        polygon.set_gds_property(FILL_FACTOR_ATTRIBUTE, f"{FILL_FACTOR_PREFIX}{fill_factor:.4f}")
+    return polygon
+
+
+def polygons_and_fill_factors_by_spec(cell, depth=None):
+    """As polygons_by_spec(), and {(layer, datatype): [fill factor or None]} in the same order: the fill factor
+    stored on each polygon (get_fill_factor())."""
+    points, fill_factors = defaultdict(list), defaultdict(list)
+    for p in cell.get_polygons(depth=depth, include_paths=True):
+        points[(p.layer, p.datatype)].append(p.points)
+        fill_factors[(p.layer, p.datatype)].append(get_fill_factor(p) if p.properties else None)
+    return dict(points), dict(fill_factors)
+
+
+def via_polygons(points, layer, datatype, fill_factors=None):
+    """gdstk polygons from point arrays, each with its fill factor stored (fill_factors: one value or None per
+    polygon, None: nothing stored)."""
+    if fill_factors is None:
+        return [gdstk.Polygon(pts, layer=layer, datatype=datatype) for pts in points]
+    return [set_fill_factor(gdstk.Polygon(pts, layer=layer, datatype=datatype), ff)
+            for pts, ff in zip(points, fill_factors)]
+
+
+def mean_fill_factor(points, fill_factors):
+    """Area-weighted mean fill factor of polygons (None counts as 1.0), None without polygons."""
+    areas = [abs(gdstk.Polygon(pts).area()) for pts in points]
+    total = sum(areas)
+    if total <= 0:
+        return None
+    return sum(a * (1.0 if f is None else f) for a, f in zip(areas, fill_factors)) / total
 
 
 def cell_bounding_box(cell):

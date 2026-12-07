@@ -2,6 +2,7 @@
 
 ## Highlights
 
+- Merged vias store their fill factor, for gds2palace's fill factor correction (not released yet)
 - Holes in merged metal are kept (1.9.1)
 - Layers with a datatype, for stackup format 3.2 (1.9.0)
 - gdstk instead of gdspy: 3 to 15 times faster, no more hangs (1.8.0)
@@ -11,7 +12,26 @@
 
 ## Not released yet
 
+### New
+
+**The fill factor of merged vias is stored in the GDSII file.**  
+A merged via is solid via metal over its whole area, so its conductance is too high by 1/fill factor, about 5
+times for a TopVia2 array. Before, the fill factor was lost: gds2palace's `fill_factor_correction` saw merged vias
+from gds_prepare_for_EM as solid metal. Now each merged via polygon carries its fill factor (original via area /
+merged area) as a GDS property, attribute 1 with the value `fill_factor=0.1770`, and the log prints it per layer.
+gds2palace and gds2openEMS (newer than 0.13.2 and 0.8.1) use it with `settings['fill_factor_correction']`. Vias
+merged before, with a stored fill factor, count with it when they are merged again, so a second run over a prepared
+file keeps the values. The same via drawn twice (e.g. a cell placed twice) counts once. This affects
+`gds_prepare_for_EM`, `gds_simplify`, setupEM's Simplify GDS and the gds2palace MCP server. Tools that don't know
+the property ignore it.
+
 ### Changed behaviour
+
+**Step 5 merges metal layers only.**  
+The per-layer merge (STEP 5) no longer merges via layers again after via array merging. Merged vias are already one
+shape per metal pair; merging them again only joined the pieces of shapes with holes into invalid polygons that the
+final repair split up again (TopVia1 of an inductor tape-out: 3,276 instead of 1,328 polygons). The via geometry is
+the same. Without via merging, vias stay as drawn. `run_simplify()` already merged only metal layers.
 
 **Merged vias follow 45° metal edges.**  
 A via array under a metal edge that isn't parallel to the x or y axis (an octagon pad, an inductor's 45° corners) used
