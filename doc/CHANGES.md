@@ -2,7 +2,8 @@
 
 ## Highlights
 
-- Merged vias store their fill factor, for gds2palace's fill factor correction (not released yet)
+- Merged vias store their fill factor, for gds2palace's fill factor correction (1.10.0)
+- Merged vias follow 45° metal edges: no staircase, no via face on the metal face (1.10.0)
 - Holes in merged metal are kept (1.9.1)
 - Layers with a datatype, for stackup format 3.2 (1.9.0)
 - gdstk instead of gdspy: 3 to 15 times faster, no more hangs (1.8.0)
@@ -10,7 +11,7 @@
 - The design cell is found automatically, or chosen with `--cell` (1.7.1)
 - Repeated openings in ground planes filled, one-off openings kept (1.7.0)
 
-## Not released yet
+## 1.10.0 (7 December 2026)
 
 ### New
 
@@ -25,12 +26,6 @@ keeps the values. The same via drawn twice (e.g. a cell placed twice) counts onc
 `gds_simplify`, setupEM's Simplify GDS and the gds2palace MCP server. Tools that don't know the property ignore it.
 
 ### Changed behaviour
-
-**Step 5 merges metal layers only.**  
-The per-layer merge (STEP 5) no longer merges via layers again after via array merging. Merged vias are already one
-shape per metal pair; merging them again only joined the pieces of shapes with holes into invalid polygons that the
-final repair split up again (TopVia1 of an inductor tape-out: 3,276 instead of 1,328 polygons). The via geometry is
-the same. Without via merging, vias stay as drawn. `run_simplify()` already merged only metal layers.
 
 **Merged vias follow 45° metal edges.**  
 A via array under a metal edge that isn't parallel to the x or y axis (an octagon pad, an inductor's 45° corners) used
@@ -48,6 +43,10 @@ KLayout plug-in test layouts, at most 0.01 µm² per layer changed.
 
 Top row: earlier versions, bottom row: now. Left: a via array under an octagon pad's 45° edge. Middle: vias that cross
 a 45° edge (zoomed in). Right: an axis-parallel edge with 0.05 µm enclosure, unchanged.
+
+**Step 5 merges metal layers only.**  
+The per-layer merge no longer merges via layers again after via array merging. The via geometry is the same, but
+shapes with holes no longer end up as many small polygons (TopVia1 of an inductor tape-out: 1,328 instead of 3,276).
 
 ## 1.9.1 (29 November 2026)
 

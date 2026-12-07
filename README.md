@@ -4,7 +4,7 @@ gds_prepare_for_EM is one of several open-source tools for EM simulation of IHP 
 
 ---
 
-**Version 1.9.1: holes in merged metal are kept.** Before, a hole in merged metal could come out filled. See [What's new](https://github.com/VolkerMuehlhaus/gds_prepare_for_EM/blob/main/doc/CHANGES.md) for all versions.
+**Version 1.10.0: merged vias store their fill factor and follow 45° metal edges.** gds2palace 0.13.3 and newer uses the fill factor for its via fill factor correction. See [What's new](https://github.com/VolkerMuehlhaus/gds_prepare_for_EM/blob/main/doc/CHANGES.md) for all versions.
 
 ---
 
