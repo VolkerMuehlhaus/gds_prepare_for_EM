@@ -9,6 +9,27 @@
 - The design cell is found automatically, or chosen with `--cell` (1.7.1)
 - Repeated openings in ground planes filled, one-off openings kept (1.7.0)
 
+## Not released yet
+
+### Changed behaviour
+
+**Merged vias follow 45° metal edges.**  
+A via array under a metal edge that isn't parallel to the x or y axis (an octagon pad, an inductor's 45° corners) used
+to give a merged via shape with a staircase outline. Its steps ended at many distances from the metal edge, some only
+a few nm, and vias clipped at the metal overlap had faces exactly on the 45° metal face. Both make thin or flat mesh
+elements. Now the steps are filled up to a line parallel to the metal edge, through the via corner closest to it,
+wherever the via array runs along that edge over a few grid pitches. No via shape comes closer than 0.1 µm to such an
+edge: closer parts are cut back. Along axis-parallel metal edges, via shapes stay as drawn, also with an enclosure
+below 0.1 µm. Merged vias still never connect different metal shapes. This affects `gds_prepare_for_EM`,
+`gds_simplify`, setupEM's Simplify GDS and the gds2palace MCP server. In the inductor test case, the via area changes
+by +0.2 % (Via4) to −1.6 % (TopVia2, vias clipped at 45° edges); layouts without 45° metal edges are unchanged. In the
+KLayout plug-in test layouts, at most 0.01 µm² per layer changed.
+
+<img src="png/via_snap_before_after.png" width="800" alt="Merged vias at 45° metal edges, before and after" />
+
+Top row: earlier versions, bottom row: now. Left: a via array under an octagon pad's 45° edge. Middle: vias that cross
+a 45° edge (zoomed in). Right: an axis-parallel edge with 0.05 µm enclosure, unchanged.
+
 ## 1.9.1 (29 November 2026)
 
 ### Fixes

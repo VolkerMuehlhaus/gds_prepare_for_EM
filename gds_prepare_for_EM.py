@@ -30,6 +30,8 @@ import numpy as np
 import shapely
 from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.geometry import LineString
+from shapely.geometry.polygon import orient
+import shapely.affinity
 from shapely.ops import split, unary_union
 from shapely.validation import make_valid
 
@@ -61,6 +63,7 @@ RING_HOLE_FRACTION_THRESHOLD = 0.90
 # connect the same metal shapes above and below. Larger than the largest
 # IHP SG13G2 via spacing (TopVia2: 1.06 um), so every regular array merges.
 DEFAULT_VIA_MERGE_SIZE = 2.0
+VIA_EDGE_MARGIN = 0.1    # um: merged vias stay this far from the metal edges at least (_snap_to_metal_edges)
 VIA_TILE_SIZE = 2000      # vias per tile when growing a large via group (_merge_via_group)
 
 
@@ -467,6 +470,175 @@ def _polygon_to_points(polygon):
   return [q.points for p in result for q in p.fracture(max_points=199)]
 
 
+def _sweep(shape, vector):
+  """shape swept along vector: the area it covers when moved from where it is by vector (Minkowski sum with the
+  segment from the origin to vector)."""
+  parts = [shape, shapely.affinity.translate(shape, *vector)]
+  quads = []
+  for polygon in getattr(shape, 'geoms', [shape]):
+    if polygon.geom_type != 'Polygon' or polygon.is_empty:
+      continue
+    for ring in [polygon.exterior, *polygon.interiors]:
+      points = np.asarray(ring.coords)
+      p, q = points[:-1], points[1:]
+      quads.append(np.stack([p, q, q + vector, p + vector], axis=1))
+  if quads:
+    parts.extend(g.buffer(0) for g in shapely.polygons(np.concatenate(quads)))   # buffer(0): either orientation
+  return unary_union(parts)
+
+
+class _MetalOutline:
+  """The rings of a metal overlap, as straight edges with their inward normals, for _snap_to_metal_edges()."""
+
+  def __init__(self, overlap):
+    self.overlap = overlap
+    self.rings = []        # per ring: (vertices, normals), vertices[i] -> vertices[i + 1] is edge i
+    lines, self.edge_of = [], []
+    for polygon in getattr(overlap, 'geoms', [overlap]):
+      if polygon.geom_type != 'Polygon' or polygon.is_empty:
+        continue
+      polygon = orient(polygon, 1.0)   # outline counterclockwise, holes clockwise: the metal is left of every edge
+      for ring in [polygon.exterior, *polygon.interiors]:
+        points = np.asarray(ring.coords)[:-1]
+        keep = np.hypot(*(np.roll(points, -1, axis=0) - points).T) > 1e-9
+        points = points[keep]
+        if len(points) < 3:
+          continue
+        direction = np.roll(points, -1, axis=0) - points
+        direction /= np.hypot(*direction.T)[:, None]
+        normals = np.stack([-direction[:, 1], direction[:, 0]], axis=1)
+        r = len(self.rings)
+        self.rings.append((points, normals))
+        for i in range(len(points)):
+          lines.append(LineString([points[i], points[(i + 1) % len(points)]]))
+          self.edge_of.append((r, i))
+    self.lines = np.array(lines, dtype=object)
+    self.tree = shapely.STRtree(self.lines) if lines else None
+
+  def near(self, shape, distance):
+    """(ring, edge, distance to shape) of the edges within distance of shape"""
+    if self.tree is None:
+      return []
+    found = self.tree.query(shape, predicate='dwithin', distance=distance)
+    return [(*self.edge_of[k], float(self.lines[k].distance(shape))) for k in found]
+
+  def strips(self, offsets, square=False):
+    """The band along the edges, edge i of ring r as deep as offsets[(r, i)] (other edges: 0). Neighbouring strips
+    meet on the line from their common vertex to where their offset lines cross, so a corner of the inner outline
+    is a clean crossing of two lines. square: a strip ends square at a corner with an edge of depth 0 (instead of
+    reaching along that edge up to where its offset line meets it)."""
+    pieces = []
+    for r in {r for r, _ in offsets}:
+      points, normals = self.rings[r]
+      n = len(points)
+      t = np.zeros(n)
+      for (ring, i), value in offsets.items():
+        if ring == r:
+          t[i] = value
+      def corner(i, depth_before, depth_after):
+        """vertex i (end of edge i - 1, start of edge i) moved to where the two offset lines cross"""
+        a, n0, n1 = points[i], normals[i - 1], normals[i]
+        d0, d1 = np.array([n0[1], -n0[0]]), np.array([n1[1], -n1[0]])
+        cross = d0[0] * d1[1] - d0[1] * d1[0]
+        if abs(cross) < 1e-6 or square and min(depth_before, depth_after) == 0:   # straight on, folding back: square
+          return a + n1 * depth_after, a + n0 * depth_before
+        p0, p1 = a + n0 * depth_before, a + n1 * depth_after
+        s = ((p1 - p0)[0] * d1[1] - (p1 - p0)[1] * d1[0]) / cross
+        point = p0 + d0 * s
+        limit = 10 * max(depth_before, depth_after)
+        if np.hypot(*(point - a)) > limit:   # very sharp corner: perpendicular
+          return a + n1 * depth_after, a + n0 * depth_before
+        return point, point
+      for i in np.flatnonzero(t > 0):
+        start, _ = corner(i, t[i - 1], t[i])
+        _, end = corner((i + 1) % n, t[i], t[(i + 1) % n])
+        quad = ShapelyPolygon([points[i], points[(i + 1) % n], end, start])
+        pieces.append(quad if quad.is_valid else make_valid(quad))
+    return unary_union(pieces) if pieces else ShapelyPolygon()
+
+
+def _snap_to_metal_edges(region, outline, reach, margin=VIA_EDGE_MARGIN):
+  """
+  A merged via shape along the edges of the metal overlap it lies in, without the steps of the via grid.
+
+  Along a metal edge that is not parallel to the x or y axis (e.g. 45 degrees), a merged via array has a staircase
+  outline: its steps end at many different distances from the metal edge, down to a few nm, which makes slivers
+  and near-coincident edges in a mesh. Here the steps are filled, up to a line parallel to the metal edge through
+  the via corner closest to it. The shape is swept towards the edge only, so it doesn't grow sideways along it.
+  Only where the shape runs along the edge over a few grid pitches: a single via or two near the edge stay.
+  A via shape never comes closer to such an edge than margin: closer parts are cut off. Along axis-parallel metal
+  edges the shape stays as drawn, also when it is closer than margin (the PDK enclosures of Via1 to Via4 are
+  smaller): faces there are exactly parallel to the metal faces and mesh cleanly.
+
+  region: shapely Polygon, a merged via shape inside the overlap
+  outline: _MetalOutline of the overlap of the metal shapes above and below
+  reach: how far a step is filled at most, in microns (deeper steps stay)
+  Returns a shapely geometry, empty if the shape lies entirely within margin of such an edge.
+  """
+  tolerance = 1e-6
+  near = outline.near(region, reach)
+  if not near:
+    return region
+  depth, fill_depth, sweeps = {}, {}, []
+  too_close = {}      # edges the shape comes closer to than margin: cut back to margin
+  for r, i, distance in near:
+    points, normals = outline.rings[r]
+    normal = normals[i]
+    if min(abs(normal[0]), abs(normal[1])) < 1e-9:    # axis-parallel: the shape stays (bounds the fill only)
+      if distance > tolerance:
+        depth[(r, i)] = distance
+      continue
+    if distance < margin:
+      too_close[(r, i)] = margin
+    target = max(distance, margin)
+    depth[(r, i)] = target
+    # fill only where the via shape runs along this edge, over a few grid pitches at least (not a single via or two)
+    a, b = points[i], points[(i + 1) % len(points)]
+    unit = (b - a) / np.hypot(*(b - a))
+    alongside = region.intersection(ShapelyPolygon([a, b, b + normal * (target + reach), a + normal * (target + reach)]))
+    if alongside.is_empty or np.ptp(np.asarray(shapely.get_coordinates(alongside)) @ unit) < 2 * reach:
+      continue
+    fill_depth[(r, i)] = target + reach
+    # the part of the shape to sweep: next to the edge, and beyond its ends (the fill is bounded by the strips)
+    along = unit * (target + 2 * reach)
+    a, b = a - along, b + along
+    band = ShapelyPolygon([a, b, b + normal * (target + 2 * reach), a + normal * (target + 2 * reach)])
+    local = region.intersection(band)
+    if not local.is_empty:
+      sweeps.append(_sweep(local, -normal * reach))
+  if not sweeps and not too_close:
+    return region
+  if not sweeps:      # nothing to fill: only the near misses are cut back
+    return _clean_snapped(region.difference(outline.strips(too_close)), region, tolerance)
+  cut = outline.strips(depth)
+  result = region
+  # square: no fill along an edge the via shape is flush with
+  band = outline.strips({**depth, **fill_depth}, square=True).difference(cut)
+  # a fill that reaches into the deepest tenth of the band fills a step deeper than reach: that step stays
+  deep = band.difference(outline.strips({**depth, **{k: v - 0.1 * reach for k, v in fill_depth.items()}}, square=True))
+  fill = unary_union(sweeps).intersection(band).difference(region)
+  fill = [g for g in getattr(fill, 'geoms', [fill])
+          if g.geom_type == 'Polygon' and g.area > tolerance and g.intersection(deep).area <= tolerance]
+  if fill:
+    result = unary_union([region, *fill])
+  # the strips only bound the fill: of the via shape itself, only what is closer than margin to an edge goes (a strip
+  # reaches past the end of its edge, along its line, and a deep one would cut into the shape there)
+  result = unary_union([result.difference(cut), region.difference(outline.strips(too_close))])
+  return _clean_snapped(result.intersection(outline.overlap), region, tolerance)
+
+
+def _clean_snapped(result, region, tolerance):
+  """result of _snap_to_metal_edges() without the slivers of the booleans: pieces and holes of next to no area,
+  repeated and collinear vertices. Empty if nothing is left (a sliver within margin of the edge)"""
+  pieces = []
+  for g in getattr(result, 'geoms', [result]):
+    if g.geom_type != 'Polygon' or g.area <= tolerance or g.intersection(region).area <= tolerance:
+      continue
+    holes = [ring for ring in g.interiors if ShapelyPolygon(ring).area > 1e-4]
+    pieces.append(ShapelyPolygon(g.exterior, holes).simplify(tolerance))
+  return unary_union(pieces) if pieces else ShapelyPolygon()
+
+
 def merge_via_array_by_metal_overlap(via_polygons, above_polygons, below_polygons,
                                      maxspacing=DEFAULT_VIA_MERGE_SIZE, keep_unmatched=False):
   """
@@ -519,8 +691,13 @@ def merge_via_array_by_metal_overlap(via_polygons, above_polygons, below_polygon
   for (above_i, below_i), vias in pair_vias.items():
     progress.update(len(vias))
     overlap = above_shapely[above_i].intersection(below_shapely[below_i])
+    outline = _MetalOutline(overlap)
+    # the deepest step of a via grid along a 45 degree edge: a diagonal of one grid pitch (the typical via: the
+    # median, a pre-merged via block among the vias doesn't count)
+    via_size = float(np.median([np.ptp(v, axis=0).max() for v in vias]))
+    reach = np.sqrt(2) * (via_size + maxspacing)
     for merged in _merge_via_group(vias, maxspacing):
-      clipped = merged.intersection(overlap)
+      clipped = _snap_to_metal_edges(merged.intersection(overlap), outline, reach)
       for part in getattr(clipped, 'geoms', [clipped]):
         if part.geom_type == 'Polygon' and part.area > 0:
           merged_points.extend(_polygon_to_points(part))

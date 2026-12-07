@@ -60,7 +60,7 @@ Optional commandline parameters, and their default value if not given:
 - `--fill-maxsize` - no upper limit
 - `--fill-mincount` - `20` (how many repeats of the same size count as fill, or as a hole pattern to fill)
 - `--max-hole-area` - no upper limit; set this to leave larger holes untouched. Independent of it, a hole is filled only if it is a density-fill cutout: no metal island of the same layer inside it (a ground plane's clearance around a circuit or a pad stays), and at most 25 µm² or of a size that repeats `--fill-mincount` times on the layer (a one-off opening under a pad stays). A fill tile placed `--fill-mincount` times or more is filled with its own fill square inside
-- `--via-merge-size` - `2` (micron): vias closer than this are merged into one shape, but only if they connect the same metal shapes above and below, so via merging never shorts different metal shapes. The merged shape is clipped to the overlap of these metal shapes. `0` = no via merging.
+- `--via-merge-size` - `2` (micron): vias closer than this are merged into one shape, but only if they connect the same metal shapes above and below, so via merging never shorts different metal shapes. The merged shape is clipped to the overlap of these metal shapes. Along metal edges that are not parallel to the x or y axis (45° edges of octagon pads, inductors), the staircase of the via grid is filled up to a line parallel to the metal edge, and the via shape stays at least 0.1 µm away from such an edge (`VIA_EDGE_MARGIN`). Along axis-parallel edges the via shape keeps its enclosure as drawn. `0` = no via merging.
 
 ```
 python gds_prepare_for_EM.py layout.gds cleaned_layout.gds --fill-minsize 1 --fill-maxsize 40 --fill-mincount 20 --max-hole-area 1
@@ -69,6 +69,10 @@ python gds_prepare_for_EM.py layout.gds cleaned_layout.gds --fill-minsize 1 --fi
 Starting from the example above, the resulting cleaned and simplified GDSII then looks like this:
 
 <img src="https://raw.githubusercontent.com/VolkerMuehlhaus/gds_prepare_for_EM/main/doc/png/cleaned_gds.png" width="800" />
+
+Via merging at metal edges, before and after the 45° edge handling (top row: earlier versions, bottom row: now). Left: a via array under an octagon pad's 45° edge, filled up to a line parallel to the edge instead of a staircase. Middle: vias that cross a 45° edge are cut back to 0.1 µm from it, so no via face lies on the metal face. Right: along an axis-parallel edge the via shape stays as drawn.
+
+<img src="https://raw.githubusercontent.com/VolkerMuehlhaus/gds_prepare_for_EM/main/doc/png/via_snap_before_after.png" width="800" />
 
 
 # Installation
