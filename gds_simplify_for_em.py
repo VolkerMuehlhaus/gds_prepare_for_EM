@@ -34,7 +34,8 @@
 import gdstk
 
 from gds_geometry_utils import (cell_bounding_box, cells_by_name, design_cell, layer_selection, layer_spec,
-                                polygons_by_spec)
+                                polygons_by_spec, polygons_and_fill_factors_by_spec, via_polygons,
+                                mean_fill_factor)
 
 # conventional GDS layer range for port (and thermal) polygons in gds2palace/setupEM,
 # same fallback as setupEM's Preferences > Ports
@@ -201,7 +202,7 @@ def run_simplify(gds_path, metal_layers, output_path, cellname="",
 
     if via_layers and via_merge_size > 0:
         lib, top_cell = _flatten_cell(lib, cellname)
-        lpp = polygons_by_spec(top_cell)
+        lpp, lpp_fill_factors = polygons_and_fill_factors_by_spec(top_cell)
         print(f'Via array merging (distance {via_merge_size} um):')
 
         def metal_polygons(layers):
@@ -219,12 +220,16 @@ def run_simplify(gds_path, metal_layers, output_path, cellname="",
             above, below = metal_polygons(above_layers), metal_polygons(below_layers)
             for purpose in purposes:
                 vias = lpp[(via_layer, purpose)]
-                merged = merge_via_array_by_metal_overlap(
-                    vias, above, below, via_merge_size, keep_unmatched=True)
+                merged, fill_factors = merge_via_array_by_metal_overlap(
+                    vias, above, below, via_merge_size, keep_unmatched=True,
+                    fill_factors=lpp_fill_factors[(via_layer, purpose)], return_fill_factors=True)
                 # filter: one pass over the cell (remove() searches the cell once per polygon)
                 top_cell.filter([(via_layer, purpose)], remove=True, paths=False, labels=False)
-                top_cell.add(*[gdstk.Polygon(pts, layer=via_layer, datatype=purpose) for pts in merged])
-                print(f'  layer {via_layer}:{purpose}: {len(vias)} -> {len(merged)} polygons')
+                # the fill factor of each merged via is stored on it, for gds2palace's fill_factor_correction
+                top_cell.add(*via_polygons(merged, via_layer, purpose, fill_factors))
+                mean = mean_fill_factor(merged, fill_factors)
+                print(f'  layer {via_layer}:{purpose}: {len(vias)} -> {len(merged)} polygons, '
+                      f'fill factor {mean or 1:.3f}')
 
     # Final polygon validity check/repair - always runs, regardless of which
     # operations above were selected. Catches any polygon still geometrically

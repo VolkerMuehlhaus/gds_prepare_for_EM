@@ -30,6 +30,8 @@ import numpy as np
 import shapely
 from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.geometry import LineString
+from shapely.geometry.polygon import orient
+import shapely.affinity
 from shapely.ops import split, unary_union
 from shapely.validation import make_valid
 
@@ -42,6 +44,10 @@ from gds_geometry_utils import (
     design_cell,
     only_cell,
     polygons_by_spec,
+    polygons_and_fill_factors_by_spec,
+    via_polygons,
+    mean_fill_factor,
+    set_fill_factor,
     layer_selection,
     cell_layers,
     flat_polygon_cell,
@@ -50,7 +56,7 @@ from gds_geometry_utils import (
     SMALL_HOLE_AREA,
 )
 
-__version__ = "1.9.1"
+__version__ = "1.10.0"
 
 # a polygon-with-hole where the hole covers this much of the exterior area
 # is treated as a thin ring, not "fill with cutout" - it gets deleted
@@ -61,6 +67,7 @@ RING_HOLE_FRACTION_THRESHOLD = 0.90
 # connect the same metal shapes above and below. Larger than the largest
 # IHP SG13G2 via spacing (TopVia2: 1.06 um), so every regular array merges.
 DEFAULT_VIA_MERGE_SIZE = 2.0
+VIA_EDGE_MARGIN = 0.1    # um: merged vias stay this far from the metal edges at least (_snap_to_metal_edges)
 VIA_TILE_SIZE = 2000      # vias per tile when growing a large via group (_merge_via_group)
 
 
@@ -226,7 +233,8 @@ def find_isolated_same_size_polygons_by_layer(cell, layers_list, minsize=1, maxs
     new_cell = gdstk.Cell(cell.name + "_cleaned")
 
     # Get polygons grouped by layer, hierarchy flattened
-    polys_by_layer = polygons_by_spec(cell)  # {(layer, datatype): [point arrays]}
+    # {(layer, datatype): [point arrays]}, and the fill factors of merged vias
+    polys_by_layer, fill_factors_by_layer = polygons_and_fill_factors_by_spec(cell)
     isolated_per_layer = defaultdict(dict)
     selected = layer_selection(layers_list)     # a layer number, or one datatype of it
 
@@ -235,7 +243,8 @@ def find_isolated_same_size_polygons_by_layer(cell, layers_list, minsize=1, maxs
             continue
 
         # Convert to gdstk.Polygon and remove exact duplicates (including layer and datatype)
-        raw_polys = [create_polygon(p, layer, datatype) for p in polys_raw]
+        raw_polys = [set_fill_factor(create_polygon(p, layer, datatype), f)
+                     for p, f in zip(polys_raw, fill_factors_by_layer[(layer, datatype)])]
         seen = set()
         all_polys = []
 
@@ -467,8 +476,178 @@ def _polygon_to_points(polygon):
   return [q.points for p in result for q in p.fracture(max_points=199)]
 
 
+def _sweep(shape, vector):
+  """shape swept along vector: the area it covers when moved from where it is by vector (Minkowski sum with the
+  segment from the origin to vector)."""
+  parts = [shape, shapely.affinity.translate(shape, *vector)]
+  quads = []
+  for polygon in getattr(shape, 'geoms', [shape]):
+    if polygon.geom_type != 'Polygon' or polygon.is_empty:
+      continue
+    for ring in [polygon.exterior, *polygon.interiors]:
+      points = np.asarray(ring.coords)
+      p, q = points[:-1], points[1:]
+      quads.append(np.stack([p, q, q + vector, p + vector], axis=1))
+  if quads:
+    parts.extend(g.buffer(0) for g in shapely.polygons(np.concatenate(quads)))   # buffer(0): either orientation
+  return unary_union(parts)
+
+
+class _MetalOutline:
+  """The rings of a metal overlap, as straight edges with their inward normals, for _snap_to_metal_edges()."""
+
+  def __init__(self, overlap):
+    self.overlap = overlap
+    self.rings = []        # per ring: (vertices, normals), vertices[i] -> vertices[i + 1] is edge i
+    lines, self.edge_of = [], []
+    for polygon in getattr(overlap, 'geoms', [overlap]):
+      if polygon.geom_type != 'Polygon' or polygon.is_empty:
+        continue
+      polygon = orient(polygon, 1.0)   # outline counterclockwise, holes clockwise: the metal is left of every edge
+      for ring in [polygon.exterior, *polygon.interiors]:
+        points = np.asarray(ring.coords)[:-1]
+        keep = np.hypot(*(np.roll(points, -1, axis=0) - points).T) > 1e-9
+        points = points[keep]
+        if len(points) < 3:
+          continue
+        direction = np.roll(points, -1, axis=0) - points
+        direction /= np.hypot(*direction.T)[:, None]
+        normals = np.stack([-direction[:, 1], direction[:, 0]], axis=1)
+        r = len(self.rings)
+        self.rings.append((points, normals))
+        for i in range(len(points)):
+          lines.append(LineString([points[i], points[(i + 1) % len(points)]]))
+          self.edge_of.append((r, i))
+    self.lines = np.array(lines, dtype=object)
+    self.tree = shapely.STRtree(self.lines) if lines else None
+
+  def near(self, shape, distance):
+    """(ring, edge, distance to shape) of the edges within distance of shape"""
+    if self.tree is None:
+      return []
+    found = self.tree.query(shape, predicate='dwithin', distance=distance)
+    return [(*self.edge_of[k], float(self.lines[k].distance(shape))) for k in found]
+
+  def strips(self, offsets, square=False):
+    """The band along the edges, edge i of ring r as deep as offsets[(r, i)] (other edges: 0). Neighbouring strips
+    meet on the line from their common vertex to where their offset lines cross, so a corner of the inner outline
+    is a clean crossing of two lines. square: a strip ends square at a corner with an edge of depth 0 (instead of
+    reaching along that edge up to where its offset line meets it)."""
+    pieces = []
+    for r in {r for r, _ in offsets}:
+      points, normals = self.rings[r]
+      n = len(points)
+      t = np.zeros(n)
+      for (ring, i), value in offsets.items():
+        if ring == r:
+          t[i] = value
+      def corner(i, depth_before, depth_after):
+        """vertex i (end of edge i - 1, start of edge i) moved to where the two offset lines cross"""
+        a, n0, n1 = points[i], normals[i - 1], normals[i]
+        d0, d1 = np.array([n0[1], -n0[0]]), np.array([n1[1], -n1[0]])
+        cross = d0[0] * d1[1] - d0[1] * d1[0]
+        if abs(cross) < 1e-6 or square and min(depth_before, depth_after) == 0:   # straight on, folding back: square
+          return a + n1 * depth_after, a + n0 * depth_before
+        p0, p1 = a + n0 * depth_before, a + n1 * depth_after
+        s = ((p1 - p0)[0] * d1[1] - (p1 - p0)[1] * d1[0]) / cross
+        point = p0 + d0 * s
+        limit = 10 * max(depth_before, depth_after)
+        if np.hypot(*(point - a)) > limit:   # very sharp corner: perpendicular
+          return a + n1 * depth_after, a + n0 * depth_before
+        return point, point
+      for i in np.flatnonzero(t > 0):
+        start, _ = corner(i, t[i - 1], t[i])
+        _, end = corner((i + 1) % n, t[i], t[(i + 1) % n])
+        quad = ShapelyPolygon([points[i], points[(i + 1) % n], end, start])
+        pieces.append(quad if quad.is_valid else make_valid(quad))
+    return unary_union(pieces) if pieces else ShapelyPolygon()
+
+
+def _snap_to_metal_edges(region, outline, reach, margin=VIA_EDGE_MARGIN):
+  """
+  A merged via shape along the edges of the metal overlap it lies in, without the steps of the via grid.
+
+  Along a metal edge that is not parallel to the x or y axis (e.g. 45 degrees), a merged via array has a staircase
+  outline: its steps end at many different distances from the metal edge, down to a few nm, which makes slivers
+  and near-coincident edges in a mesh. Here the steps are filled, up to a line parallel to the metal edge through
+  the via corner closest to it. The shape is swept towards the edge only, so it doesn't grow sideways along it.
+  Only where the shape runs along the edge over a few grid pitches: a single via or two near the edge stay.
+  A via shape never comes closer to such an edge than margin: closer parts are cut off. Along axis-parallel metal
+  edges the shape stays as drawn, also when it is closer than margin (the PDK enclosures of Via1 to Via4 are
+  smaller): faces there are exactly parallel to the metal faces and mesh cleanly.
+
+  region: shapely Polygon, a merged via shape inside the overlap
+  outline: _MetalOutline of the overlap of the metal shapes above and below
+  reach: how far a step is filled at most, in microns (deeper steps stay)
+  Returns a shapely geometry, empty if the shape lies entirely within margin of such an edge.
+  """
+  tolerance = 1e-6
+  near = outline.near(region, reach)
+  if not near:
+    return region
+  depth, fill_depth, sweeps = {}, {}, []
+  too_close = {}      # edges the shape comes closer to than margin: cut back to margin
+  for r, i, distance in near:
+    points, normals = outline.rings[r]
+    normal = normals[i]
+    if min(abs(normal[0]), abs(normal[1])) < 1e-9:    # axis-parallel: the shape stays (bounds the fill only)
+      if distance > tolerance:
+        depth[(r, i)] = distance
+      continue
+    if distance < margin:
+      too_close[(r, i)] = margin
+    target = max(distance, margin)
+    depth[(r, i)] = target
+    # fill only where the via shape runs along this edge, over a few grid pitches at least (not a single via or two)
+    a, b = points[i], points[(i + 1) % len(points)]
+    unit = (b - a) / np.hypot(*(b - a))
+    alongside = region.intersection(ShapelyPolygon([a, b, b + normal * (target + reach), a + normal * (target + reach)]))
+    if alongside.is_empty or np.ptp(np.asarray(shapely.get_coordinates(alongside)) @ unit) < 2 * reach:
+      continue
+    fill_depth[(r, i)] = target + reach
+    # the part of the shape to sweep: next to the edge, and beyond its ends (the fill is bounded by the strips)
+    along = unit * (target + 2 * reach)
+    a, b = a - along, b + along
+    band = ShapelyPolygon([a, b, b + normal * (target + 2 * reach), a + normal * (target + 2 * reach)])
+    local = region.intersection(band)
+    if not local.is_empty:
+      sweeps.append(_sweep(local, -normal * reach))
+  if not sweeps and not too_close:
+    return region
+  if not sweeps:      # nothing to fill: only the near misses are cut back
+    return _clean_snapped(region.difference(outline.strips(too_close)), region, tolerance)
+  cut = outline.strips(depth)
+  result = region
+  # square: no fill along an edge the via shape is flush with
+  band = outline.strips({**depth, **fill_depth}, square=True).difference(cut)
+  # a fill that reaches into the deepest tenth of the band fills a step deeper than reach: that step stays
+  deep = band.difference(outline.strips({**depth, **{k: v - 0.1 * reach for k, v in fill_depth.items()}}, square=True))
+  fill = unary_union(sweeps).intersection(band).difference(region)
+  fill = [g for g in getattr(fill, 'geoms', [fill])
+          if g.geom_type == 'Polygon' and g.area > tolerance and g.intersection(deep).area <= tolerance]
+  if fill:
+    result = unary_union([region, *fill])
+  # the strips only bound the fill: of the via shape itself, only what is closer than margin to an edge goes (a strip
+  # reaches past the end of its edge, along its line, and a deep one would cut into the shape there)
+  result = unary_union([result.difference(cut), region.difference(outline.strips(too_close))])
+  return _clean_snapped(result.intersection(outline.overlap), region, tolerance)
+
+
+def _clean_snapped(result, region, tolerance):
+  """result of _snap_to_metal_edges() without the slivers of the booleans: pieces and holes of next to no area,
+  repeated and collinear vertices. Empty if nothing is left (a sliver within margin of the edge)"""
+  pieces = []
+  for g in getattr(result, 'geoms', [result]):
+    if g.geom_type != 'Polygon' or g.area <= tolerance or g.intersection(region).area <= tolerance:
+      continue
+    holes = [ring for ring in g.interiors if ShapelyPolygon(ring).area > 1e-4]
+    pieces.append(ShapelyPolygon(g.exterior, holes).simplify(tolerance))
+  return unary_union(pieces) if pieces else ShapelyPolygon()
+
+
 def merge_via_array_by_metal_overlap(via_polygons, above_polygons, below_polygons,
-                                     maxspacing=DEFAULT_VIA_MERGE_SIZE, keep_unmatched=False):
+                                     maxspacing=DEFAULT_VIA_MERGE_SIZE, keep_unmatched=False,
+                                     fill_factors=None, return_fill_factors=False):
   """
   Replace a via array with a few solid via shapes, without ever connecting
   different metal shapes.
@@ -490,44 +669,130 @@ def merge_via_array_by_metal_overlap(via_polygons, above_polygons, below_polygon
   Vias without metal above or below are dropped, or kept unchanged with
   keep_unmatched=True.
 
-  Returns a list of point arrays (one per merged via shape).
+  fill_factors: per via polygon, the fraction of it that is real via metal (None or 1.0: a real via), e.g. the
+  fill factor stored on a via that was merged before (get_fill_factor()). It weights that via's area in the fill
+  factor of the merged shape.
+
+  Returns a list of point arrays (one per merged via shape). With return_fill_factors=True: (point arrays, fill
+  factors), the fill factor of each merged shape (original via area / merged area, at most 1.0), or for a kept
+  unmatched via its own (None if it had none).
   """
-  vias = [np.asarray(v, dtype=float) for v in via_polygons if len(v) >= 3]
+  if fill_factors is None:
+    fill_factors = [None] * len(via_polygons)
+  kept = [(np.asarray(v, dtype=float), f) for v, f in zip(via_polygons, fill_factors) if len(v) >= 3]
+  vias = [v for v, _ in kept]
+  weights = [f for _, f in kept]
   if not vias:
-    return []
+    return ([], []) if return_fill_factors else []
   above_shapely = _metal_shapes(above_polygons)
   below_shapely = _metal_shapes(below_polygons)
 
   via_shapely = _shapely_polygons(vias)
   has_area = shapely.area(via_shapely) > 0
   vias = [v for v, keep in zip(vias, has_area) if keep]
+  weights = [w for w, keep in zip(weights, has_area) if keep]
   via_shapely = via_shapely[has_area]
+  # the same via drawn twice (e.g. a cell placed twice) counts once
+  unique = _first_of_duplicates(vias)
+  vias = [vias[k] for k in unique]
+  weights = [weights[k] for k in unique]
+  via_shapely = via_shapely[unique]
+  overlapping = _overlapping(via_shapely)
   above_of = _best_overlapping_polygons(via_shapely, above_shapely)
   below_of = _best_overlapping_polygons(via_shapely, below_shapely)
 
   # group vias by which (above-polygon, below-polygon) pair they land in
   pair_vias = defaultdict(list)
+  pair_index = defaultdict(list)
   unmatched = []
-  for via_pts, above_i, below_i in zip(vias, above_of, below_of):
+  for k, (via_pts, above_i, below_i) in enumerate(zip(vias, above_of, below_of)):
     if above_i < 0 or below_i < 0:
-      unmatched.append(via_pts)  # via without metal on one side
+      unmatched.append((via_pts, weights[k]))  # via without metal on one side
       continue
     pair_vias[(int(above_i), int(below_i))].append(via_pts)
+    pair_index[(int(above_i), int(below_i))].append(k)
 
   merged_points = []
+  merged_fill_factors = []
   progress = Progress(sum(len(v) for v in pair_vias.values()), "vias merged")
   for (above_i, below_i), vias in pair_vias.items():
     progress.update(len(vias))
     overlap = above_shapely[above_i].intersection(below_shapely[below_i])
+    outline = _MetalOutline(overlap)
+    # the deepest step of a via grid along a 45 degree edge: a diagonal of one grid pitch (the typical via: the
+    # median, a pre-merged via block among the vias doesn't count)
+    via_size = float(np.median([np.ptp(v, axis=0).max() for v in vias]))
+    reach = np.sqrt(2) * (via_size + maxspacing)
+    group_shapes = via_shapely[pair_index[(above_i, below_i)]]
+    invalid = ~shapely.is_valid(group_shapes)     # e.g. a keyhole polygon of a via merged before
+    group_shapes[invalid] = shapely.make_valid(group_shapes[invalid])
+    group_overlapping = overlapping[pair_index[(above_i, below_i)]]
+    group_weights = np.array([1.0 if weights[k] is None else weights[k] for k in pair_index[(above_i, below_i)]])
+    tree = shapely.STRtree(group_shapes)
     for merged in _merge_via_group(vias, maxspacing):
-      clipped = merged.intersection(overlap)
+      clipped = _snap_to_metal_edges(merged.intersection(overlap), outline, reach)
       for part in getattr(clipped, 'geoms', [clipped]):
         if part.geom_type == 'Polygon' and part.area > 0:
-          merged_points.extend(_polygon_to_points(part))
+          fill_factor = _fill_factor(part, group_shapes, group_weights, tree, group_overlapping)
+          points = _polygon_to_points(part)
+          merged_points.extend(points)
+          merged_fill_factors.extend([fill_factor] * len(points))
   progress.done()
   if keep_unmatched:
-    merged_points.extend(unmatched)
-  return merged_points
+    merged_points.extend(v for v, _ in unmatched)
+    merged_fill_factors.extend(w for _, w in unmatched)
+  return (merged_points, merged_fill_factors) if return_fill_factors else merged_points
+
+
+def _first_of_duplicates(vias):
+  """Indices of the vias without the repeats of a via drawn more than once (the same vertices, any start)."""
+  first = []
+  by_length = defaultdict(list)
+  for k, v in enumerate(vias):
+    by_length[len(v)].append(k)
+  for _, idx in by_length.items():
+    pts = np.round(np.stack([vias[k] for k in idx]), 6)
+    keys = np.sort(pts[..., 0] + 1j * pts[..., 1], axis=1)     # vertices sorted by x, then y
+    _, at = np.unique(keys.view(np.float64), axis=0, return_index=True)
+    first.extend(np.asarray(idx)[at])
+  return np.sort(np.asarray(first, dtype=int))
+
+
+def _overlapping(shapes):
+  """Mask of the shapes whose area overlaps another one (touching doesn't count)."""
+  mask = np.zeros(len(shapes), dtype=bool)
+  if len(shapes) < 2:
+    return mask
+  a, b = shapely.STRtree(shapes).query(shapes, predicate='intersects')
+  pair = a < b
+  a, b = a[pair], b[pair]
+  if len(a):
+    overlap = shapely.area(shapely.intersection(shapes[a], shapes[b])) > 1e-12
+    mask[a[overlap]] = True
+    mask[b[overlap]] = True
+  return mask
+
+
+def _fill_factor(shape, vias, weights, tree, overlapping):
+  """The fraction of shape covered by the vias, each weighted by its own fill factor (weights): real via
+  metal / shape area, at most 1.0. The areas are added up; vias that overlap another one (overlapping) count
+  their union once."""
+  nearby = tree.query(shape, predicate='intersects')
+  if len(nearby) == 0 or shape.area <= 0:
+    return 1.0
+  shapely.prepare(shape)
+  covered = 0.0
+  separate = nearby[~overlapping[nearby]]
+  if len(separate):
+    inside = shapely.contains_properly(shape, vias[separate])
+    covered += float(np.sum(weights[separate[inside]] * shapely.area(vias[separate[inside]])))
+    crossing = separate[~inside]      # on the outline: only the part inside counts
+    if len(crossing):
+      covered += float(np.sum(weights[crossing] * shapely.area(shapely.intersection(vias[crossing], shape))))
+  together = nearby[overlapping[nearby]]
+  for weight in np.unique(weights[together]):
+    covered += weight * unary_union(vias[together[weights[together] == weight]]).intersection(shape).area
+  return float(min(1.0, covered / shape.area))
 
 
 def merge_polygons (polygons, max_points=999):
@@ -553,6 +818,25 @@ def merge_polygons (polygons, max_points=999):
   return [q.points for p in merged for q in p.fracture(max_points=max_points)]
 
 
+def carry_fill_factors(polygons, fill_factors, merged_polygons):
+  """The fill factor of each merged polygon (point arrays) from the polygons it was merged from and their fill
+  factors (None: 1.0): area-weighted, at most 1.0. None for a merged polygon without any fill factor below it."""
+  shapes = shapely.make_valid(_shapely_polygons([np.asarray(p, dtype=float) for p in polygons]))
+  weights = np.array([1.0 if f is None else f for f in fill_factors])
+  stored = np.array([f is not None for f in fill_factors])
+  tree = shapely.STRtree(shapes)
+  result = []
+  for pts in merged_polygons:
+    merged = make_valid(ShapelyPolygon(pts))
+    nearby = tree.query(merged, predicate='intersects')
+    if len(nearby) == 0 or not stored[nearby].any() or merged.area <= 0:
+      result.append(None)
+      continue
+    covered = sum(weights[k] * shapes[k].intersection(merged).area for k in nearby)
+    result.append(float(min(1.0, covered / merged.area)))
+  return result
+
+
 def merge_polygons_by_layer(cell, layers_list=None):
   """
   Merge (boolean OR) all polygons within each (layer, datatype) group of a
@@ -573,16 +857,21 @@ def merge_polygons_by_layer(cell, layers_list=None):
   new_lib = gdstk.Library()
   new_cell = gdstk.Cell(cell.name + "_merged_by_layer")
 
-  polys_by_layer = polygons_by_spec(cell, depth=0)
+  polys_by_layer, fill_factors_by_layer = polygons_and_fill_factors_by_spec(cell, depth=0)
   selected = None if layers_list is None else layer_selection(layers_list)
   for (layer, datatype), polys in polys_by_layer.items():
     if not polys:
       continue
+    fill_factors = fill_factors_by_layer[(layer, datatype)]
     if selected is not None and not selected(layer, datatype):
-      new_cell.add(*[gdstk.Polygon(pts, layer=layer, datatype=datatype) for pts in polys])
+      new_cell.add(*via_polygons(polys, layer, datatype, fill_factors))
       continue
     merged_points = merge_polygons(polys)
-    new_cell.add(*[gdstk.Polygon(pts, layer=layer, datatype=datatype) for pts in merged_points])
+    if any(f is not None for f in fill_factors):    # merged vias: their fill factors go to the merged shapes
+      new_cell.add(*via_polygons(merged_points, layer, datatype,
+                                 carry_fill_factors(polys, fill_factors, merged_points)))
+    else:
+      new_cell.add(*[gdstk.Polygon(pts, layer=layer, datatype=datatype) for pts in merged_points])
 
   new_lib.add(new_cell)
   return new_lib
@@ -611,7 +900,7 @@ def fill_repeated_holes_by_layer(cell, layers_list, mincount=20, max_hole_area=N
   # top cell name
   new_cell = gdstk.Cell(cell.name)
 
-  polys_by_layer = polygons_by_spec(cell, depth=0)
+  polys_by_layer, fill_factors_by_layer = polygons_and_fill_factors_by_spec(cell, depth=0)
   selected = layer_selection(layers_list)
   for (layer, datatype), polys in polys_by_layer.items():
     fill_holes = []
@@ -642,9 +931,9 @@ def fill_repeated_holes_by_layer(cell, layers_list, mincount=20, max_hole_area=N
 
     if fill_holes:
       merged_points = merge_polygons(list(polys) + [np.array(hole.exterior.coords)[:-1] for hole in fill_holes])
-    else:
-      merged_points = polys
-    new_cell.add(*[gdstk.Polygon(pts, layer=layer, datatype=datatype) for pts in merged_points])
+      new_cell.add(*[gdstk.Polygon(pts, layer=layer, datatype=datatype) for pts in merged_points])
+    else:     # unchanged, with the fill factors of merged vias
+      new_cell.add(*via_polygons(polys, layer, datatype, fill_factors_by_layer[(layer, datatype)]))
 
   new_lib.add(new_cell)
   return new_lib
@@ -692,8 +981,8 @@ def merge_via_arrays_in_cell (input_cell, layers_list, maxspacing=DEFAULT_VIA_ME
     via_metal_layers = set(layer_above_dict.values()) | set(layer_below_dict.values())
     _merge_layers_in_place(input_cell, via_metal_layers)
 
-    # polygons by layer-purpose pair
-    LPPpolylist = polygons_by_spec(input_cell, depth=0)
+    # polygons by layer-purpose pair, and the fill factors stored on vias merged before
+    LPPpolylist, LPPfillfactors = polygons_and_fill_factors_by_spec(input_cell, depth=0)
     used_layers = {layer for (layer, purpose) in LPPpolylist}
 
     for layer_to_extract_gds in layers_list:
@@ -718,15 +1007,17 @@ def merge_via_arrays_in_cell (input_cell, layers_list, maxspacing=DEFAULT_VIA_ME
                         layer_below_polygons = LPPpolylist.get((layer_below_dict[layer], 0), [])  # drawing
 
                         started = time.monotonic()
-                        merged_points = merge_via_array_by_metal_overlap(
-                            layerpolygons, layer_above_polygons, layer_below_polygons, maxspacing
+                        merged_points, fill_factors = merge_via_array_by_metal_overlap(
+                            layerpolygons, layer_above_polygons, layer_below_polygons, maxspacing,
+                            fill_factors=LPPfillfactors[(layer, purpose)], return_fill_factors=True
                         )
-                        print(f"  merged into {len(merged_points)} via polygons "
-                              f"({time.monotonic() - started:.1f} s)", flush=True)
-                        new_cell.add(*[gdstk.Polygon(pts, layer=layer, datatype=purpose) for pts in merged_points])
+                        mean = mean_fill_factor(merged_points, fill_factors)
+                        print(f"  merged into {len(merged_points)} via polygons, fill factor {mean or 1:.3f} "
+                              f"(stored on each polygon, see README) ({time.monotonic() - started:.1f} s)", flush=True)
+                        new_cell.add(*via_polygons(merged_points, layer, purpose, fill_factors))
 
                     else:
-                        new_cell.add(*[gdstk.Polygon(pts, layer=layer, datatype=purpose) for pts in layerpolygons])
+                        new_cell.add(*via_polygons(layerpolygons, layer, purpose, LPPfillfactors[(layer, purpose)]))
     new_lib.add(new_cell)
     return new_lib
 
@@ -974,9 +1265,12 @@ def main():
     # cluster of fill units into its own small isolated polygon, while real
     # connected metal (including the octagons from STEP 4, if they touch a
     # trace) merges into one (or a few) large, usually unique shape.
-    steps.next('\nSTEP 5: merge polygons per layer')
+    # Metal layers only: via layers are as STEP 3 left them. Merged vias are already one shape per metal pair, and
+    # merging them again only joins the pieces of a shape with holes into invalid polygons that STEP 7 has to
+    # split up again; without via merging, vias stay as drawn.
+    steps.next('\nSTEP 5: merge polygons per layer (metal layers)')
     convert_top = convert_lib.top_level()[0]
-    merged_by_layer_lib = merge_polygons_by_layer(convert_top, layers_list=layers_list)
+    merged_by_layer_lib = merge_polygons_by_layer(convert_top, layers_list=metal_layers_list)
 
     # STEP 5b: fill holes that only appear after merging - a mesh drawn as
     # several polygons whose seams cut through a row of openings leaves only

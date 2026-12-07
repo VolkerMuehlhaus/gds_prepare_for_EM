@@ -2,12 +2,51 @@
 
 ## Highlights
 
+- Merged vias store their fill factor, for gds2palace's fill factor correction (1.10.0)
+- Merged vias follow 45° metal edges: no staircase, no via face on the metal face (1.10.0)
 - Holes in merged metal are kept (1.9.1)
 - Layers with a datatype, for stackup format 3.2 (1.9.0)
 - gdstk instead of gdspy: 3 to 15 times faster, no more hangs (1.8.0)
 - Only density-fill cutouts are filled; clearances around circuits and pad openings stay (1.8.0)
 - The design cell is found automatically, or chosen with `--cell` (1.7.1)
 - Repeated openings in ground planes filled, one-off openings kept (1.7.0)
+
+## 1.10.0 (7 December 2026)
+
+### New
+
+**The fill factor of merged vias is stored in the GDSII file.**  
+A merged via is solid via metal over its whole area, so its conductance is too high by 1/fill factor, about 5 times
+for a TopVia2 array. Before, the fill factor was lost: gds2palace's `fill_factor_correction` saw merged vias from
+gds_prepare_for_EM as solid metal. Now each merged via polygon carries its fill factor (original via area / merged
+area) as a GDS property, attribute 1 with the value `fill_factor=0.1770`, and the log prints it per layer. gds2palace
+0.13.3 and newer and gds2openEMS newer than 0.8.1 use it with `settings['fill_factor_correction']`. Vias merged
+before, with a stored fill factor, count with it when they are merged again, so a second run over a prepared file
+keeps the values. The same via drawn twice (e.g. a cell placed twice) counts once. This affects `gds_prepare_for_EM`,
+`gds_simplify`, setupEM's Simplify GDS and the gds2palace MCP server. Tools that don't know the property ignore it.
+
+### Changed behaviour
+
+**Merged vias follow 45° metal edges.**  
+A via array under a metal edge that isn't parallel to the x or y axis (an octagon pad, an inductor's 45° corners) used
+to give a merged via shape with a staircase outline. Its steps ended at many distances from the metal edge, some only
+a few nm, and vias clipped at the metal overlap had faces exactly on the 45° metal face. Both make thin or flat mesh
+elements. Now the steps are filled up to a line parallel to the metal edge, through the via corner closest to it,
+wherever the via array runs along that edge over a few grid pitches. No via shape comes closer than 0.1 µm to such an
+edge: closer parts are cut back. Along axis-parallel metal edges, via shapes stay as drawn, also with an enclosure
+below 0.1 µm. Merged vias still never connect different metal shapes. This affects `gds_prepare_for_EM`,
+`gds_simplify`, setupEM's Simplify GDS and the gds2palace MCP server. In the inductor test case, the via area changes
+by +0.2 % (Via4) to −1.6 % (TopVia2, vias clipped at 45° edges); layouts without 45° metal edges are unchanged. In the
+KLayout plug-in test layouts, at most 0.01 µm² per layer changed.
+
+<img src="png/via_snap_before_after.png" width="800" alt="Merged vias at 45° metal edges, before and after" />
+
+Top row: earlier versions, bottom row: now. Left: a via array under an octagon pad's 45° edge. Middle: vias that cross
+a 45° edge (zoomed in). Right: an axis-parallel edge with 0.05 µm enclosure, unchanged.
+
+**Step 5 merges metal layers only.**  
+The per-layer merge no longer merges via layers again after via array merging. The via geometry is the same, but
+shapes with holes no longer end up as many small polygons (TopVia1 of an inductor tape-out: 1,328 instead of 3,276).
 
 ## 1.9.1 (29 November 2026)
 
