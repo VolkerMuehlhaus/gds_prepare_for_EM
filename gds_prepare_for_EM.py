@@ -45,6 +45,7 @@ from gds_geometry_utils import (
     only_cell,
     polygons_by_spec,
     polygons_and_fill_factors_by_spec,
+    merged_area_union,
     via_polygons,
     mean_fill_factor,
     set_fill_factor,
@@ -907,11 +908,7 @@ def fill_repeated_holes_by_layer(cell, layers_list, mincount=20, max_hole_area=N
     if selected(layer, datatype) and polys:
       # union of all pieces (merge_polygons() fractures to max_points, so one
       # hole can be enclosed by several output polygons)
-      parts = []
-      for pts in polys:
-        geom = make_valid(ShapelyPolygon(pts))
-        parts.extend(g for g in getattr(geom, 'geoms', [geom]) if g.geom_type == "Polygon" and g.area > 0)
-      union = unary_union(parts)
+      union = merged_area_union(polys, f'Layer {layer}:{datatype}')
       holes = [ShapelyPolygon(ring) for g in getattr(union, 'geoms', [union]) if g.geom_type == "Polygon"
                for ring in g.interiors]
 

@@ -11,6 +11,19 @@
 - The design cell is found automatically, or chosen with `--cell` (1.7.1)
 - Repeated openings in ground planes filled, one-off openings kept (1.7.0)
 
+## Next version
+
+### Fixes
+
+**Ground plane openings are found in layouts exported by KLayout.**  
+KLayout writes a metal mesh with its openings as one large polygon with zero-width cuts, and the cuts can join
+separate parts of the plane. The measurement of ground plane openings (`fill_ground_holes` of `run_simplify`, and
+`measure_holes` / `fill_ground_holes` of the gds2palace MCP) dropped such a polygon completely, so its openings were
+neither reported nor filled. These polygons are now read the way a GDSII reader reads them (as gdstk's boolean does), and the openings are found.
+Layouts whose ground planes are drawn as tiles or small pieces were not affected. A warning now says when the merged
+metal of a layer differs from the drawn metal by more than 0.1 %, so that openings measured on it can't go missing
+unnoticed again.
+
 ## 1.10.0 (7 December 2026)
 
 ### New
