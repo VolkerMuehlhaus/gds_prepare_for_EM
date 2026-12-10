@@ -2,6 +2,7 @@
 
 ## Highlights
 
+- Ground plane openings are found in layouts exported by KLayout (1.10.1)
 - Merged vias store their fill factor, for gds2palace's fill factor correction (1.10.0)
 - Merged vias follow 45° metal edges: no staircase, no via face on the metal face (1.10.0)
 - Holes in merged metal are kept (1.9.1)
@@ -11,7 +12,7 @@
 - The design cell is found automatically, or chosen with `--cell` (1.7.1)
 - Repeated openings in ground planes filled, one-off openings kept (1.7.0)
 
-## Next version
+## 1.10.1 (10 December 2026)
 
 ### Fixes
 
