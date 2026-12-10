@@ -256,19 +256,12 @@ def run_simplify(gds_path, metal_layers, output_path, cellname="",
     lib.write_gds(output_path, max_points=8190)
 
 
-def _merged_parts(polygons):
-    """Union of a layer's polygons, as a list of shapely Polygons (with their holes)."""
-    from shapely.geometry import Polygon as ShapelyPolygon
-    from shapely.ops import unary_union
-    from shapely.validation import make_valid
+def _merged_parts(polygons, label=""):
+    """Union of a layer's polygons, as a list of shapely Polygons (with their holes); warns if its area differs
+    from the drawn area (merged_area_union())."""
+    from gds_geometry_utils import merged_area_union
 
-    parts = []
-    for pts in polygons:
-        if len(pts) < 3:
-            continue
-        geom = make_valid(ShapelyPolygon(pts))
-        parts.extend(g for g in getattr(geom, "geoms", [geom]) if g.geom_type == "Polygon" and g.area > 0)
-    union = unary_union(parts)
+    union = merged_area_union(polygons, label)
     return [g for g in getattr(union, "geoms", [union]) if g.geom_type == "Polygon"]
 
 
@@ -302,7 +295,7 @@ def ground_plane_holes(cell, layers_list, mincount=20, size_tol=1e-3):
     for (layer, datatype), polys in polygons_by_spec(cell).items():
         if not selected(layer, datatype) or not polys:
             continue
-        parts = _merged_parts(polys)
+        parts = _merged_parts(polys, f"Layer {layer}:{datatype}")
         grounds = [g for g in parts if _is_ground_plane(g, layout_area)]
         sizes = {}
         for g in grounds:

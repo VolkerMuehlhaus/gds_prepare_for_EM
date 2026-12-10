@@ -51,6 +51,45 @@ from shapely.validation import make_valid, explain_validity
 
 # ============= hole / cutout decomposition =============
 
+def shapely_parts(points):
+    """The area of a GDSII polygon (point array) as valid shapely Polygons.
+
+    A valid polygon is returned as it is. KLayout writes a polygon with holes as one
+    boundary with zero-width cuts to each hole (a "keyhole" polygon), which shapely
+    calls invalid. make_valid() then returns a GeometryCollection, and part of the
+    metal can end up inside a MultiPolygon of it, or be taken for a hole when a cut
+    runs along a hole edge. The boolean of gdstk follows the winding of the boundary,
+    as a GDSII reader does: its result, fractured into small valid pieces, covers the
+    same area as the drawn polygon. Union the pieces to get the holes back.
+    """
+    raw = ShapelyPolygon(points) if len(points) >= 3 else None
+    if raw is None:
+        return []
+    if raw.is_valid:
+        return [raw] if raw.area > 0 else []
+    reference = gdstk.boolean([gdstk.Polygon(points)], [], "or")
+    for max_points in (8, 6, 5):
+        pieces = [ShapelyPolygon(q.points) for p in reference for q in p.fracture(max_points=max_points)]
+        if all(piece.is_valid for piece in pieces):
+            return [piece for piece in pieces if piece.area > 0]
+    fixed = make_valid(raw)     # last resort: every polygon part, also those inside a MultiPolygon
+    return [g for g in shapely.get_parts(shapely.get_parts(fixed)) if g.geom_type == "Polygon" and g.area > 0]
+
+
+def merged_area_union(polygons, label=""):
+    """Union of point arrays as shapely geometry (shapely_parts() of each), checked against the area that gdstk's
+    boolean gives the same polygons. A difference of more than 0.1 % means shapely read some metal differently from a GDSII reader
+    (e.g. a polygon form shapely_parts() doesn't handle yet): openings measured on the union could then be missing
+    or wrong, so it is printed as a warning. Returns the union."""
+    union = unary_union([part for pts in polygons for part in shapely_parts(pts)])
+    valid = [pts for pts in polygons if len(pts) >= 3]
+    expected = sum(p.area() for p in gdstk.boolean([gdstk.Polygon(pts) for pts in valid], [], "or")) if valid else 0.0
+    if abs(union.area - expected) > 1e-3 * max(expected, 1e-12):     # gdstk's boolean rounds to its grid
+        print(f"WARNING: {label or 'layer'}: merged area {union.area:.6g} differs from the drawn area {expected:.6g}: "
+              "openings measured on this layer may be missing or wrong")
+    return union
+
+
 def decompose_polygon_holes(points, min_hole_area=1e-6):
     """
     Resolve a GDSII polygon that may encode a hole via a self-intersecting
