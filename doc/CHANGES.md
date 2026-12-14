@@ -34,7 +34,7 @@ A merged via is solid via metal over its whole area, so its conductance is too h
 for a TopVia2 array. Before, the fill factor was lost: gds2palace's `fill_factor_correction` saw merged vias from
 gds_prepare_for_EM as solid metal. Now each merged via polygon carries its fill factor (original via area / merged
 area) as a GDS property, attribute 1 with the value `fill_factor=0.1770`, and the log prints it per layer. gds2palace
-0.13.3 and newer and gds2openEMS newer than 0.8.1 use it with `settings['fill_factor_correction']`. Vias merged
+0.13.3 and newer and gds2openEMS 0.8.2 and newer use it with `settings['fill_factor_correction']`. Vias merged
 before, with a stored fill factor, count with it when they are merged again, so a second run over a prepared file
 keeps the values. The same via drawn twice (e.g. a cell placed twice) counts once. This affects `gds_prepare_for_EM`,
 `gds_simplify`, setupEM's Simplify GDS and the gds2palace MCP server. Tools that don't know the property ignore it.
